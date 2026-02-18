@@ -1,6 +1,6 @@
 /*
  * Standalone x86 test: verify Q4 matmul C implementation against known values.
- * Reads the BNET file directly and runs one forward step's worth of computation.
+ * Reads the PSNT file directly and runs one forward step's worth of computation.
  * Compile: gcc -O2 -o test_q4_c tools/test_q4_c.c -lm
  */
 #include <stdio.h>
@@ -97,7 +97,7 @@ static int32_t read_i32(FILE* f) {
 }
 
 int main(int argc, char** argv) {
-    const char* bnet_path = "cd_rom/DATA/LLM/tinyllama-110M-q4.bnet";
+    const char* psnt_path = "cd_rom/DATA/LLM/tinyllama-110M-q4.psnt";
     FILE* f;
     uint32_t magic, version, quant_type, flags, freq_blocks;
     int dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len;
@@ -113,9 +113,9 @@ int main(int argc, char** argv) {
     unsigned char *weight_buf;
     int l, h, i, t;
 
-    if (argc > 1) bnet_path = argv[1];
-    f = fopen(bnet_path, "rb");
-    if (!f) { fprintf(stderr, "Cannot open %s\n", bnet_path); return 1; }
+    if (argc > 1) psnt_path = argv[1];
+    f = fopen(psnt_path, "rb");
+    if (!f) { fprintf(stderr, "Cannot open %s\n", psnt_path); return 1; }
 
     /* Read header */
     magic = read_u32(f);
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     groups_per_dim = dim / Q4_GROUP_SIZE;
     groups_per_hidden = hidden_dim / Q4_GROUP_SIZE;
 
-    printf("BNET: magic=%08X qt=%d dim=%d hid=%d layers=%d heads=%d kv=%d vocab=%d seq=%d shared=%d\n",
+    printf("PSNT: magic=%08X qt=%d dim=%d hid=%d layers=%d heads=%d kv=%d vocab=%d seq=%d shared=%d\n",
            magic, quant_type, dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len, shared);
 
     if (quant_type != 4) { fprintf(stderr, "Not Q4\n"); return 1; }

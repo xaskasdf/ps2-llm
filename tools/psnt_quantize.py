@@ -29,7 +29,7 @@ def qbytes_for(rows, cols):
     return (total + 3) // 4
 
 def quantize_row(row):
-    # BitNet b1.58-style ternary with per-row scale.
+    # Ternary with per-row scale.
     s = 0.0
     for v in row:
         s += abs(v)
@@ -129,9 +129,9 @@ def copy_floats(f, out, count):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Quantize llama2.c .bin to BitNet ternary format")
+    ap = argparse.ArgumentParser(description="Quantize llama2.c .bin to PSNT ternary format")
     ap.add_argument("input", help="input float32 .bin")
-    ap.add_argument("output", help="output .bnet")
+    ap.add_argument("output", help="output .psnt")
     args = ap.parse_args()
 
     model_size = os.path.getsize(args.input)
@@ -151,7 +151,7 @@ def main():
             shared = shared_detected
 
         with open(args.output, "wb") as out:
-            out.write(struct.pack('<I', 0x54454e42))  # 'BNET'
+            out.write(struct.pack('<I', 0x544e5350))  # 'PSNT'
             out.write(struct.pack('<I', 1))          # version
             out.write(struct.pack('<I', 1))          # quant_type: 1 = ternary
             out.write(struct.pack('<I', 1 if shared else 0))

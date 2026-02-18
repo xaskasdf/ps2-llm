@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Convert brandon-tiny-10m safetensors (BF16) to BNET v3 per-row Q4 or Q8.
+"""Convert brandon-tiny-10m safetensors (BF16) to PSNT v3 per-row Q4 or Q8.
 
-BNET v3 header (15 x uint32 = 60 bytes):
-  magic=BNET, version=3, quant_type={4|8},
+PSNT v3 header (15 x uint32 = 60 bytes):
+  magic=PSNT, version=3, quant_type={4|8},
   flags (bit0:shared, bit1:denseformer, bit2:value_residual),
   freq_blocks=0, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
   vocab_size, seq_len, rope_theta(float), n_unique_layers, n_registers
@@ -135,9 +135,9 @@ def write_floats(out, arr):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert brandon-tiny safetensors to BNET v3 Q4/Q8")
+        description="Convert brandon-tiny safetensors to PSNT v3 Q4/Q8")
     ap.add_argument('safetensors', help='input model.safetensors')
-    ap.add_argument('output', help='output .bnet file')
+    ap.add_argument('output', help='output .psnt file')
     ap.add_argument('--config', default=None,
                     help='config.json path (default: same dir as safetensors)')
     ap.add_argument('--quant', choices=['q4', 'q8'], default='q4',
@@ -193,8 +193,8 @@ def main():
         flags |= 4  # bit 2: value residual
 
     with open(args.output, 'wb') as out:
-        # BNET v3 header (15 x uint32 = 60 bytes)
-        out.write(struct.pack('<I', 0x54454e42))  # magic 'BNET'
+        # PSNT v3 header (15 x uint32 = 60 bytes)
+        out.write(struct.pack('<I', 0x544e5350))  # magic 'PSNT'
         out.write(struct.pack('<I', 3))            # version 3
         out.write(struct.pack('<I', quant_type))     # quant_type
         out.write(struct.pack('<I', flags))

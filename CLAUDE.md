@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-PS2 LLM Demo: runs a 110M-parameter LLaMA-2 language model on PlayStation 2 hardware using BitNet ternary quantization to fit the model in PS2's 32 MB RAM.
+PS2 LLM Demo: runs small LLaMA-like language models on PlayStation 2 hardware. The primary model is **brandon-tiny-10m** (Q8, ~10.4 MB), a custom architecture with DenseFormer attention, block sharing, value residual, and register tokens. Model weights stream from CD-ROM through a 27 MB static heap using the PSNT binary format.
 
 ## Build
 
@@ -21,35 +21,39 @@ Build configuration is in `game.cfg` (project name, disc code, memory pool size 
 Requires Python with `numpy` and `torch` (venv in `venv/`):
 
 ```bash
-# 1. Hugging Face → llama2.c float32 format
-python tools/hf_to_llama2c.py third_party/tinyllama-110M-fp32/ cd_rom/DATA/LLM/tinyllama-110M.bin
+# Brandon model: safetensors → PSNT v3 Q8
+python3 tools/brandon_to_psnt.py --quant q8 third_party/brandon-tiny/model.safetensors cd_rom/DATA/LLM/brandon-q8.psnt
 
-# 2. Convert HF tokenizer to binary
-python tools/hf_tokenizer_to_llama2c.py third_party/tinyllama-110M-fp32/tokenizer.json cd_rom/DATA/LLM/tok32k.bin
+# SentencePiece tokenizer → binary
+python3 tools/sp_tokenizer_to_llama2c.py third_party/brandon-tiny/tokenizer.model cd_rom/DATA/LLM/tok8k.bin
 
-# 3. Float32 → BitNet ternary quantization
-python tools/bitnet_quantize.py cd_rom/DATA/LLM/tinyllama-110M.bin cd_rom/DATA/LLM/tinyllama-110M.bnet
+# Standard HF models: HF → llama2.c float32 → PSNT ternary or Q4
+python3 tools/hf_to_llama2c.py third_party/model-dir/ model.bin
+python3 tools/psnt_quantize.py model.bin model.psnt       # ternary
+python3 tools/q4_quantize.py model.bin model.psnt          # Q4
+
+# Verification
+python3 tools/verify_brandon.py third_party/brandon-tiny/model.safetensors cd_rom/DATA/LLM/brandon-q8.psnt
 ```
-
-The quantized `.bnet` file (~27 MB) and tokenizer `tok32k.bin` are what get loaded at runtime from the CD-ROM.
 
 ## Architecture
 
 ### Source Files
 
-- **`game_main.c`** — PS2 application entry point, UI, and hardware initialization. Overrides `malloc`/`free` to use the engine's block allocator (`biw_mem`). Manages IOP module loading (SIO2MAN, PADMAN), CD-ROM filesystem init, controller input, and a text console (79x27 chars). Contains a UI state machine: IDLE → KEYBOARD (D-pad prompt editing) → GENERATING (streaming LLM output).
+- **`game_main.c`** — PS2 application entry point, UI, and hardware initialization. Overrides `malloc`/`free` to use the engine's block allocator (`biw_mem`). Manages IOP module loading (SIO2MAN, PADMAN), CD-ROM filesystem init, controller input, and a text console (79x27 chars). Contains a UI state machine: IDLE -> KEYBOARD (D-pad prompt editing) -> GENERATING (streaming LLM output). Defines `LLM_STREAMING` before including `llama_ps2.c`.
 
-- **`llama_ps2.c`** — Self-contained LLM inference engine. Included inline by `game_main.c` (not compiled separately). Implements the full transformer forward pass, BPE tokenizer, BitNet weight dequantization, KV cache, RoPE, RMSNorm, and top-k sampling with temperature/repeat penalty. Has its own memory tracking layer (`llm_malloc`/`llm_calloc`/`llm_free`) on top of the overridden malloc.
+- **`llama_ps2.c`** — Self-contained LLM inference engine. Included inline by `game_main.c` (not compiled separately). Implements streaming transformer forward pass (weights read from CD one matrix at a time), BPE tokenizer, ternary/Q4/Q8 weight dequantization, KV cache, RoPE, RMSNorm, and top-k sampling with temperature/repeat penalty. Supports PSNT v1/v2/v3 formats including brandon-specific features (DWA, block sharing, value residual, register tokens).
 
 - **`game_scene.c`** — Minimal stubs for engine scene callbacks.
 
-### BitNet Quantization Format
+### PSNT Model Format
 
-Documented in `BITNET.md`. Key points:
-- Magic: `0x54454e42` ("BNET"), version 1
-- Weights are ternary {-1, 0, +1} packed 4 values per byte (2 bits each)
-- Per-row float scale factors for dequantization
-- Reduces model from ~418 MB (fp32) to ~27 MB
+Documented in `PSNT.md`. Supports three quantization types:
+- **Ternary** (v1): 2-bit packed {-1, 0, +1}, per-row scales
+- **Q4** (v2): 4-bit packed, per-group scales (group_size=32)
+- **Q8** (v3): int8, per-row scales
+
+v3 adds support for block sharing (`n_unique_layers`), DenseFormer (DWA weights), value residual, and register tokens.
 
 ### External Dependencies
 
@@ -59,14 +63,16 @@ Documented in `BITNET.md`. Key points:
 ### Key Constraints
 
 - **C89-compatible code** — the PS2 cross-compiler requires C89. Declare variables at block scope, no `//` comments in headers, no mixed declarations and code.
-- **32 MB total RAM** — 12 MB engine pool + ~27 MB quantized model + tokenizer + runtime buffers must all fit.
+- **32 MB total RAM** — 12 MB engine pool + 27 MB static streaming heap. Model weights stream from CD-ROM rather than loading entirely into RAM.
 - **Non-standard controller button masks** — documented in `PAD_TROUBLESHOOTING.md`. Button bits are inverted (`0xffff ^ raw_data`).
 - **CD-ROM file paths** — PS2 cdvd uses paths like `cdrom0:\\DATA\\LLM\\FILE.BIN;1`.
 
 ### Runtime Data (cd_rom/)
 
-- `cd_rom/DATA/LLM/tinyllama-110M.bnet` — quantized model loaded at runtime
-- `cd_rom/DATA/LLM/tok32k.bin` — 32k-vocab BPE tokenizer loaded at runtime
+- `cd_rom/DATA/LLM/brandon-q8.psnt` — brandon-tiny-10m Q8 model (~10.4 MB)
+- `cd_rom/DATA/LLM/tok8k.bin` — 8k-vocab BPE tokenizer
+- `cd_rom/DATA/LLM/stories260K.bin` — stories-260K model (tiny test model)
+- `cd_rom/DATA/LLM/tok512.bin` — 512-vocab tokenizer (for stories model)
 - `cd_rom/SLUS_999.99` — PS2 executable (rebuilt ELF)
 - `cd_rom/SYSTEM.CNF` — PS2 boot configuration
 - IOP modules: `SIO2MAN.IRX`, `PADMAN.IRX`

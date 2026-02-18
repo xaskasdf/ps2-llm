@@ -1,4 +1,4 @@
-// PS2 LLM Demo - tinyllama-110M (BitNet)
+/* PS2 LLM Demo */
 #include "biw_engine.h"
 #include "../ps2_biw_engine/src/overlay/biw_text.h"
 #include "../ps2_biw_engine/src/geometry/simple_model_loader.h"
@@ -105,10 +105,10 @@ static unsigned char* g_llm_heap = NULL;
 static StreamCtx g_stream;
 static unsigned char* g_tok_data = NULL;
 static int g_tok_size = 0;
-static unsigned char g_bnet_header[2048] __attribute__((aligned(64)));
+static unsigned char g_psnt_header[2048] __attribute__((aligned(64)));
 static unsigned char g_cd_scratch[32768] __attribute__((aligned(64))); /* 16 sectors */
-static int g_bnet_header_size = 0;
-static int g_bnet_lsn = 0;
+static int g_psnt_header_size = 0;
+static int g_psnt_lsn = 0;
 static int g_chat_mode = 0;
 
 static int llm_cd_read_callback(void* dst, size_t offset, size_t size, void* user) {
@@ -124,7 +124,7 @@ static int llm_cd_read_callback(void* dst, size_t offset, size_t size, void* use
 
     if (size == 0) return 0;
 
-    start_sector = g_bnet_lsn + (int)(offset / 2048);
+    start_sector = g_psnt_lsn + (int)(offset / 2048);
     sub_offset = (int)(offset % 2048);
     total_sectors = (int)((sub_offset + size + 2047) / 2048);
 
@@ -525,18 +525,6 @@ static void init_pad(void) {
     }
 }
 
-static int wait_for_square_press(void) {
-    unsigned char rdata[32];
-    unsigned short pad;
-    for (;;) {
-        if (scePadRead(0, 0, rdata) > 0) {
-            pad = (unsigned short)(0xffff ^ ((rdata[2] << 8) | rdata[3]));
-            if (pad & PAD_BTN_SQUARE) return 1;
-        }
-    }
-    return 0;
-}
-
 static void init_timer0(void) {
     *(volatile unsigned int *)0x10000010 = 0x82;
     *(volatile unsigned int *)0x10000000 = 0;
@@ -683,23 +671,23 @@ static void run_generation_streaming(const char* prompt) {
     g_stream.read_user = NULL;
 
     {
-        /* Detect BNET version from header: version at bytes 4-7 */
-        unsigned int bnet_ver = 0;
+        /* Detect PSNT version from header: version at bytes 4-7 */
+        unsigned int psnt_ver = 0;
         int gen_rc;
-        if (g_bnet_header_size >= 8) {
-            bnet_ver = (unsigned int)g_bnet_header[4] |
-                       ((unsigned int)g_bnet_header[5] << 8) |
-                       ((unsigned int)g_bnet_header[6] << 16) |
-                       ((unsigned int)g_bnet_header[7] << 24);
+        if (g_psnt_header_size >= 8) {
+            psnt_ver = (unsigned int)g_psnt_header[4] |
+                       ((unsigned int)g_psnt_header[5] << 8) |
+                       ((unsigned int)g_psnt_header[6] << 16) |
+                       ((unsigned int)g_psnt_header[7] << 24);
         }
-        if (bnet_ver >= 3) {
-            printf("LLM: BNET v%u -> brandon path\n", bnet_ver);
-            gen_rc = llm_generate_brandon(g_bnet_header, (size_t)g_bnet_header_size,
+        if (psnt_ver >= 3) {
+            printf("LLM: PSNT v%u -> brandon path\n", psnt_ver);
+            gen_rc = llm_generate_brandon(g_psnt_header, (size_t)g_psnt_header_size,
                                           g_tok_data, (size_t)g_tok_size,
                                           &g_stream, prompt, 256, 0.4f, 0.9f,
                                           llm_stream_cb, NULL, &g_stats);
         } else {
-            gen_rc = llm_generate_streaming(g_bnet_header, (size_t)g_bnet_header_size,
+            gen_rc = llm_generate_streaming(g_psnt_header, (size_t)g_psnt_header_size,
                                             g_tok_data, (size_t)g_tok_size,
                                             &g_stream, prompt, 256, 0.4f, 0.9f,
                                             g_chat_mode,
@@ -791,35 +779,35 @@ int main(void) {
 
     /* Discover model + tokenizer pair from LSN table.
      * Priority: SmolLM2 Q4 > TinyLlama Q4 > TinyLlama ternary
-     * file_table names may have directory prefix (e.g. DATA\\LLM\\FOO.BNET)
+     * file_table names may have directory prefix (e.g. DATA\\LLM\\FOO.PSNT)
      * so match by suffix instead of exact strcmp. */
     {
         static const struct { const char* model; const char* tok; int chat; } model_table[] = {
-            { "BRANDON-Q8.BNET",  "TOK8K.BIN", 1 },
+            { "BRANDON-Q8.PSNT",  "TOK8K.BIN", 1 },
             { "STORIES260K.BIN",  "TOK512.BIN", 0 },
             { NULL, NULL, 0 }
         };
         const char* tok_name = NULL;
         int mi;
-        g_bnet_lsn = 0;
+        g_psnt_lsn = 0;
         g_chat_mode = 0;
         for (mi = 0; model_table[mi].model != NULL; mi++) {
             for (i = 0; file_table[i].name != NULL; i++) {
                 size_t fl = strlen(file_table[i].name);
                 size_t ml = strlen(model_table[mi].model);
                 if (ml <= fl && strcmp(file_table[i].name + fl - ml, model_table[mi].model) == 0) {
-                    g_bnet_lsn = file_table[i].lsn;
+                    g_psnt_lsn = file_table[i].lsn;
                     tok_name = model_table[mi].tok;
                     g_chat_mode = model_table[mi].chat;
                     printf("LLM: found %s at LSN %d (size=%d) chat=%d\n",
-                           model_table[mi].model, g_bnet_lsn, file_table[i].size, g_chat_mode);
+                           model_table[mi].model, g_psnt_lsn, file_table[i].size, g_chat_mode);
                     break;
                 }
             }
-            if (g_bnet_lsn != 0) break;
+            if (g_psnt_lsn != 0) break;
         }
-        if (g_bnet_lsn == 0) {
-            console_puts("No model BNET in LSN table\n");
+        if (g_psnt_lsn == 0) {
+            console_puts("No model PSNT in LSN table\n");
             render_frame();
             return -1;
         }
@@ -875,21 +863,21 @@ int main(void) {
         }
     }
 
-    /* Read first sector to get BNET header */
+    /* Read first sector to get PSNT header */
     {
         sceCdRMode rd_mode;
         rd_mode.trycount = 0;
         rd_mode.spindlctrl = SCECdSpinNom;
         rd_mode.datapattern = SCECdSecS2048;
-        if (!sceCdRead(g_bnet_lsn, 1, g_bnet_header, &rd_mode)) {
-            console_puts("Failed to read BNET header\n");
+        if (!sceCdRead(g_psnt_lsn, 1, g_psnt_header, &rd_mode)) {
+            console_puts("Failed to read PSNT header\n");
             render_frame();
             return -1;
         }
         sceCdSync(0);
-        g_bnet_header_size = 2048;
+        g_psnt_header_size = 2048;
     }
-    printf("LLM: BNET header read ok\n");
+    printf("LLM: PSNT header read ok\n");
 
     /* Auto-generate once at startup */
     mode = UI_GENERATING;

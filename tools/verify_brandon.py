@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Verify brandon-tiny BNET v3 Q4/Q8 against FP32 reference.
+"""Verify brandon-tiny PSNT v3 Q4/Q8 against FP32 reference.
 
-Loads the FP32 model from safetensors, loads the quantized BNET file,
+Loads the FP32 model from safetensors, loads the quantized PSNT file,
 runs a forward pass for a ChatML prompt, and compares outputs.
 
 Features tested: block sharing, DenseFormer DWA, value residual, register tokens.
@@ -45,7 +45,7 @@ def load_safetensors(path):
     return tensors
 
 
-# ---- BNET v3 Q4 loading ----
+# ---- PSNT v3 Q4 loading ----
 
 def read_u32(f):
     return struct.unpack('<I', f.read(4))[0]
@@ -89,11 +89,11 @@ def dequant_matrix_q8_perrow(f, rows, cols):
     return mat
 
 
-def load_bnet_v3(path):
-    """Load BNET v3 file, return dict with dequantized weights."""
+def load_psnt_v3(path):
+    """Load PSNT v3 file, return dict with dequantized weights."""
     with open(path, 'rb') as f:
         magic = read_u32(f)
-        assert magic == 0x54454e42, f"Bad magic: 0x{magic:X}"
+        assert magic == 0x544e5350, f"Bad magic: 0x{magic:X}"
         version = read_u32(f)
         assert version == 3, f"Expected v3, got v{version}"
         quant_type = read_u32(f)
@@ -115,7 +115,7 @@ def load_bnet_v3(path):
 
         kv_dim = dim * n_kv_heads // n_heads
 
-        print(f"BNET v3: dim={dim} hidden={hidden_dim} layers={n_layers} "
+        print(f"PSNT v3: dim={dim} hidden={hidden_dim} layers={n_layers} "
               f"unique={n_unique} vocab={vocab_size} registers={n_registers} "
               f"flags=0x{flags:X}")
 
@@ -436,9 +436,9 @@ def load_tokenizer(tok_model_path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Verify brandon BNET v3 Q4/Q8")
+    ap = argparse.ArgumentParser(description="Verify brandon PSNT v3 Q4/Q8")
     ap.add_argument('safetensors', help='FP32 model.safetensors')
-    ap.add_argument('bnet', help='BNET v3 Q4 file')
+    ap.add_argument('psnt', help='PSNT v3 Q4 file')
     ap.add_argument('--tokenizer', default=None, help='tokenizer.model for text gen')
     ap.add_argument('--gen-tokens', type=int, default=32, help='tokens to generate')
     args = ap.parse_args()
@@ -446,9 +446,9 @@ def main():
     print("=== Loading FP32 model ===")
     tensors = load_safetensors(args.safetensors)
 
-    print("\n=== Loading BNET v3 ===")
-    bnet = load_bnet_v3(args.bnet)
-    meta = bnet['_meta']
+    print("\n=== Loading PSNT v3 ===")
+    psnt = load_psnt_v3(args.psnt)
+    meta = psnt['_meta']
 
     n_layers = meta['n_layers']
     n_registers = meta['n_registers']
@@ -459,7 +459,7 @@ def main():
     # --- Test 1: Embedding cosine similarity ---
     print("\n=== Test 1: Embedding quality ===")
     fp32_emb = tensors['tok_embeddings.weight']
-    qt_emb = bnet['tok_emb']
+    qt_emb = psnt['tok_emb']
     qt_label = f"Q{meta.get('quant_type', 4)}"
     sims = []
     for i in range(0, meta['vocab_size'], max(1, meta['vocab_size'] // 100)):
@@ -487,8 +487,8 @@ def main():
         'v': np.zeros((n_layers, seq_len + n_registers, kv_dim), dtype=np.float32)
     }
     for r in range(n_registers):
-        forward_brandon(bnet, r, r, kv_q4, is_register=True)
-    logits_q4 = forward_brandon(bnet, 4, n_registers, kv_q4, is_register=False)
+        forward_brandon(psnt, r, r, kv_q4, is_register=True)
+    logits_q4 = forward_brandon(psnt, 4, n_registers, kv_q4, is_register=False)
 
     logit_sim = cos_sim(logits_fp32, logits_q4)
     top_fp32 = np.argsort(logits_fp32)[-10:][::-1]
@@ -537,7 +537,7 @@ def main():
             ("FP32", lambda tok, pos, kv, is_reg: forward_fp32(tensors, tok, pos, kv, n_registers, is_reg),
              lambda: {'k': np.zeros((n_layers, 300, kv_dim), np.float32),
                        'v': np.zeros((n_layers, 300, kv_dim), np.float32)}),
-            (f"{qt_label:4s}", lambda tok, pos, kv, is_reg: forward_brandon(bnet, tok, pos, kv, is_reg),
+            (f"{qt_label:4s}", lambda tok, pos, kv, is_reg: forward_brandon(psnt, tok, pos, kv, is_reg),
              lambda: {'k': np.zeros((n_layers, 300, kv_dim), np.float32),
                        'v': np.zeros((n_layers, 300, kv_dim), np.float32)}),
         ]:

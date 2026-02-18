@@ -5,7 +5,7 @@ Token embedding: per-row Q4 (scale = max(|row|) / 7, 2 values per byte)
 Layer weights:   per-group Q4 with group_size=32 (scale per group of 32 along input dim)
 
 Supports both 7-field (legacy) and 8-field (with rope_theta) .bin headers.
-Writes BNET v2 header with rope_theta.
+Writes PSNT v2 header with rope_theta.
 """
 import argparse
 import os
@@ -199,7 +199,7 @@ def detect_layout(model_size, header_size, dim, hidden, n_layers, n_heads, n_kv_
 def main():
     ap = argparse.ArgumentParser(description="Quantize llama2.c .bin to Q4 format")
     ap.add_argument("input", help="input float32 .bin")
-    ap.add_argument("output", help="output .bnet (Q4)")
+    ap.add_argument("output", help="output .psnt (Q4)")
     ap.add_argument("--group-size", type=int, default=GROUP_SIZE, help="group size for layer weight quantization")
     ap.add_argument("--rope-theta", type=float, default=None, help="override rope_theta (auto-detected from header)")
     args = ap.parse_args()
@@ -259,8 +259,8 @@ def main():
         f.seek(header_size, os.SEEK_SET)
 
         with open(args.output, "wb") as out:
-            # BNET v2 Header (13 x 4 bytes = 52 bytes)
-            out.write(struct.pack('<I', 0x54454e42))  # 'BNET' magic
+            # PSNT v2 Header (13 x 4 bytes = 52 bytes)
+            out.write(struct.pack('<I', 0x544e5350))  # 'PSNT' magic
             out.write(struct.pack('<I', 2))           # version 2
             out.write(struct.pack('<I', 4))           # quant_type = 4 (Q4)
             out.write(struct.pack('<I', 1 if shared else 0))  # flags

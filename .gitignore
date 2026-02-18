@@ -5,7 +5,7 @@
 *.iso
 *.iml
 *.ims
-*.bnet
+*.psnt
 *.bin
 *.pyc
 __pycache__/

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quick verification: compare BNET ternary/Q4 inference with float32 reference."""
+"""Quick verification: compare PSNT ternary/Q4 inference with float32 reference."""
 import struct
 import sys
 import numpy as np
@@ -51,11 +51,11 @@ def qbytes_for(rows, cols):
 def q4bytes_for(rows, cols):
     return (rows * cols + 1) // 2
 
-def load_bnet(path):
-    """Load BNET file, return config + weights."""
+def load_psnt(path):
+    """Load PSNT file, return config + weights."""
     with open(path, 'rb') as f:
         magic = read_u32(f)
-        assert magic == 0x54454e42, f"bad magic: {hex(magic)}"
+        assert magic == 0x544e5350, f"bad magic: {hex(magic)}"
         version = read_u32(f)
         quant_type = read_u32(f)
         flags = read_u32(f)
@@ -74,24 +74,24 @@ def load_bnet(path):
         if version >= 2:
             rope_theta = struct.unpack('<f', f.read(4))[0]
 
-        print(f"BNET: dim={dim} hidden={hidden_dim} layers={n_layers} heads={n_heads} "
+        print(f"PSNT: dim={dim} hidden={hidden_dim} layers={n_layers} heads={n_heads} "
               f"kv_heads={n_kv_heads} vocab={vocab_size} seq={seq_len} shared={shared} "
               f"freq_blocks={freq_blocks} quant_type={quant_type} rope_theta={rope_theta}")
 
         kv_dim = dim * n_kv_heads // n_heads
 
         if quant_type == 4:
-            return _load_bnet_q4(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
+            return _load_psnt_q4(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
                                  vocab_size, seq_len, shared, kv_dim, freq_blocks, rope_theta)
         elif quant_type == 1:
-            return _load_bnet_ternary(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
+            return _load_psnt_ternary(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
                                       vocab_size, seq_len, shared, kv_dim, freq_blocks, rope_theta)
         else:
             raise ValueError(f"unsupported quant_type={quant_type}")
 
-def _load_bnet_q4(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
+def _load_psnt_q4(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
                    vocab_size, seq_len, shared, kv_dim, freq_blocks, rope_theta=10000.0):
-    """Load Q4 BNET file."""
+    """Load Q4 PSNT file."""
     groups_per_dim = dim // Q4_GROUP_SIZE
     groups_per_hidden = hidden_dim // Q4_GROUP_SIZE
 
@@ -155,9 +155,9 @@ def _load_bnet_q4(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
         'w3_group_scales': w3_group_scales, 'w3_packed_bytes': w3_packed_bytes,
     }
 
-def _load_bnet_ternary(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
+def _load_psnt_ternary(f, dim, hidden_dim, n_layers, n_heads, n_kv_heads,
                         vocab_size, seq_len, shared, kv_dim, freq_blocks, rope_theta=10000.0):
-    """Load ternary BNET file."""
+    """Load ternary PSNT file."""
     # Token embedding
     tok_scales = read_f32_array(f, vocab_size)
     tok_packed = np.frombuffer(f.read(qbytes_for(vocab_size, dim)), dtype=np.uint8)
@@ -387,8 +387,8 @@ def forward_fp32(model, token, pos, kv_cache_k, kv_cache_v):
         raise NotImplementedError("non-shared classifier")
     return logits
 
-def forward_bnet(model, token, pos, kv_cache_k, kv_cache_v):
-    """Single-token forward pass with BNET model (ternary or Q4)."""
+def forward_psnt(model, token, pos, kv_cache_k, kv_cache_v):
+    """Single-token forward pass with PSNT model (ternary or Q4)."""
     dim = model['dim']
     n_heads = model['n_heads']
     n_kv_heads = model['n_kv_heads']
@@ -500,43 +500,43 @@ def load_tokenizer(path):
     return vocab, scores
 
 def main():
-    bnet_path = "cd_rom/DATA/LLM/tinyllama-110M.bnet"
+    psnt_path = "cd_rom/DATA/LLM/tinyllama-110M.psnt"
     fp32_path = "cd_rom/DATA/LLM/tinyllama-110M.bin"
     tok_path = "cd_rom/DATA/LLM/tok32k.bin"
 
     # Allow overriding paths via command line
     if len(sys.argv) > 1:
-        bnet_path = sys.argv[1]
+        psnt_path = sys.argv[1]
     if len(sys.argv) > 2:
         fp32_path = sys.argv[2]
     if len(sys.argv) > 3:
         tok_path = sys.argv[3]
 
-    print("Loading BNET model...")
-    bnet = load_bnet(bnet_path)
+    print("Loading PSNT model...")
+    psnt = load_psnt(psnt_path)
     print("Loading FP32 model...")
     fp32 = load_fp32(fp32_path)
     print("Loading tokenizer...")
     vocab, scores = load_tokenizer(tok_path)
     print(f"Tokenizer: {len(vocab)} tokens, first few: {vocab[:5]}")
 
-    qt = bnet.get('quant_type', 1)
+    qt = psnt.get('quant_type', 1)
     qt_name = "Q4" if qt == 4 else "ternary"
 
     # Compare embeddings for a few tokens
     print(f"\n=== Embedding comparison ({qt_name}) ===")
     for tok_id in [1, 100, 1000, 5000]:
-        if tok_id < bnet['vocab_size']:
+        if tok_id < psnt['vocab_size']:
             fp32_emb = fp32['tok_emb'][tok_id]
-            bnet_emb = bnet['tok_emb'][tok_id]
-            cos_sim = np.dot(fp32_emb, bnet_emb) / (np.linalg.norm(fp32_emb) * np.linalg.norm(bnet_emb) + 1e-8)
-            rel_err = np.mean(np.abs(fp32_emb - bnet_emb)) / (np.mean(np.abs(fp32_emb)) + 1e-8)
+            psnt_emb = psnt['tok_emb'][tok_id]
+            cos_sim = np.dot(fp32_emb, psnt_emb) / (np.linalg.norm(fp32_emb) * np.linalg.norm(psnt_emb) + 1e-8)
+            rel_err = np.mean(np.abs(fp32_emb - psnt_emb)) / (np.mean(np.abs(fp32_emb)) + 1e-8)
             print(f"Token {tok_id}: cos_sim={cos_sim:.4f}, rel_err={rel_err:.4f}, "
-                  f"fp32 norm={np.linalg.norm(fp32_emb):.4f}, bnet norm={np.linalg.norm(bnet_emb):.4f}")
+                  f"fp32 norm={np.linalg.norm(fp32_emb):.4f}, psnt norm={np.linalg.norm(psnt_emb):.4f}")
 
     # Run a single forward pass with token=1 (BOS) at pos=0
-    n_layers = bnet['n_layers']
-    kv_dim = bnet['kv_dim']
+    n_layers = psnt['n_layers']
+    kv_dim = psnt['kv_dim']
     seq_len = 256
 
     print(f"\n=== Forward pass comparison ({qt_name}, BOS token, pos=0) ===")
@@ -546,14 +546,14 @@ def main():
     logits_fp32 = forward_fp32(fp32, 1, 0, kv_k_fp32, kv_v_fp32)
 
     print(f"Running {qt_name} forward...")
-    kv_k_bnet = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
-    kv_v_bnet = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
-    logits_bnet = forward_bnet(bnet, 1, 0, kv_k_bnet, kv_v_bnet)
+    kv_k_psnt = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
+    kv_v_psnt = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
+    logits_psnt = forward_psnt(psnt, 1, 0, kv_k_psnt, kv_v_psnt)
 
     # Compare logits
     top_k = 10
     fp32_top = np.argsort(logits_fp32)[-top_k:][::-1]
-    bnet_top = np.argsort(logits_bnet)[-top_k:][::-1]
+    psnt_top = np.argsort(logits_psnt)[-top_k:][::-1]
 
     print(f"\nFP32 top-{top_k} tokens:")
     for i, idx in enumerate(fp32_top):
@@ -561,28 +561,28 @@ def main():
         print(f"  {i+1}. token={idx} logit={logits_fp32[idx]:.4f} '{tok_str}'")
 
     print(f"\n{qt_name} top-{top_k} tokens:")
-    for i, idx in enumerate(bnet_top):
+    for i, idx in enumerate(psnt_top):
         tok_str = vocab[idx] if idx < len(vocab) else f"<{idx}>"
-        print(f"  {i+1}. token={idx} logit={logits_bnet[idx]:.4f} '{tok_str}'")
+        print(f"  {i+1}. token={idx} logit={logits_psnt[idx]:.4f} '{tok_str}'")
 
     # Logit statistics
     print(f"\nFP32 logits: min={logits_fp32.min():.4f} max={logits_fp32.max():.4f} "
           f"mean={logits_fp32.mean():.4f} std={logits_fp32.std():.4f}")
-    print(f"{qt_name} logits: min={logits_bnet.min():.4f} max={logits_bnet.max():.4f} "
-          f"mean={logits_bnet.mean():.4f} std={logits_bnet.std():.4f}")
+    print(f"{qt_name} logits: min={logits_psnt.min():.4f} max={logits_psnt.max():.4f} "
+          f"mean={logits_psnt.mean():.4f} std={logits_psnt.std():.4f}")
 
     # Cosine similarity of full logit vectors
-    cos_sim = np.dot(logits_fp32, logits_bnet) / (np.linalg.norm(logits_fp32) * np.linalg.norm(logits_bnet) + 1e-8)
+    cos_sim = np.dot(logits_fp32, logits_psnt) / (np.linalg.norm(logits_fp32) * np.linalg.norm(logits_psnt) + 1e-8)
     print(f"Logit cosine similarity: {cos_sim:.4f}")
 
-    # Generate a few tokens with greedy decoding (BNET)
+    # Generate a few tokens with greedy decoding (PSNT)
     print(f"\n=== Greedy generation ({qt_name}, 20 tokens) ===")
     kv_k = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
     kv_v = np.zeros((n_layers, seq_len, kv_dim), dtype=np.float32)
     generated = []
     token = 1  # BOS
     for pos in range(20):
-        logits = forward_bnet(bnet, token, pos, kv_k, kv_v)
+        logits = forward_psnt(psnt, token, pos, kv_k, kv_v)
         next_tok = int(np.argmax(logits))
         if next_tok < len(vocab):
             generated.append(vocab[next_tok])

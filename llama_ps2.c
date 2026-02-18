@@ -1,4 +1,4 @@
-/* Minimal Llama2.c-based inference for PS2 (C89-friendly) */
+/* PS2 LLM inference engine — PSNT format (C89) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +10,7 @@
 typedef unsigned long long uint64;
 
 #define REAL_EPSILON 1e-5f
-#define MODEL_MAGIC_BNET 0x54454e42u /* 'BNET' little-endian */
+#define MODEL_MAGIC_PSNT 0x544e5350u /* 'PSNT' little-endian */
 
 static float safe_exp(float x) { return expf(x); }
 static float safe_sqrt(float x) { return sqrtf(x); }
@@ -84,8 +84,8 @@ typedef struct {
     int vocab_size;
     int seq_len;
     float rope_theta;
-    int n_unique_layers;  /* BNET v3: unique weight blocks (block sharing) */
-    int n_registers;      /* BNET v3: register token count */
+    int n_unique_layers;  /* PSNT v3: unique weight blocks (block sharing) */
+    int n_registers;      /* PSNT v3: register token count */
 } Config;
 
 typedef struct {
@@ -122,7 +122,7 @@ typedef struct {
     float* q_w3_s;
     unsigned char* q_wcls;
     float* q_wcls_s;
-    /* BNET v3 (brandon): DWA + register tokens */
+    /* PSNT v3 (brandon): DWA + register tokens */
     float* dwa_weights;       /* [n_layers * (n_layers + 1)] */
     float* register_tokens;   /* [n_registers * dim] */
     float* all_h;             /* [(n_layers + 1) * dim] DWA scratch */
@@ -186,7 +186,7 @@ static int read_config_from_memory(const unsigned char* data, size_t size, Confi
     if (out_shared) *out_shared = (raw_vocab < 0);
     if (raw_vocab < 0) raw_vocab = -raw_vocab;
     config->vocab_size = raw_vocab;
-    config->rope_theta = 10000.0f; /* default; overridden by BNET v2 */
+    config->rope_theta = 10000.0f; /* default; overridden by PSNT v2 */
 
     /* basic sanity checks */
     if (config->dim <= 0 || config->dim > 4096) return -2;
@@ -199,7 +199,7 @@ static int read_config_from_memory(const unsigned char* data, size_t size, Confi
     return 0;
 }
 
-/* forward for BitNet sizing */
+/* forward for PSNT sizing */
 static size_t qbytes_for(int out, int in);
 
 static size_t expected_model_bytes(Config* config, int shared_weights, int freq_cis_blocks) {
@@ -229,7 +229,7 @@ static size_t expected_model_bytes(Config* config, int shared_weights, int freq_
     return 7 * 4 + total_floats * 4;
 }
 
-static size_t expected_bitnet_bytes(Config* config, int shared_weights, int freq_cis_blocks) {
+static size_t expected_psnt_bytes(Config* config, int shared_weights, int freq_cis_blocks) {
     size_t total = 0;
     size_t head_size = (size_t)config->dim / (size_t)config->n_heads;
     size_t kv_dim = (size_t)config->dim * (size_t)config->n_kv_heads / (size_t)config->n_heads;
@@ -441,7 +441,7 @@ static void read_floats(const unsigned char** p, float* dst, size_t n, const uns
     }
 }
 
-static int read_bitnet_header(const unsigned char* data, size_t size, Config* config,
+static int read_psnt_header(const unsigned char* data, size_t size, Config* config,
                               int* out_shared, int* out_freq_blocks, int* out_quant_type,
                               const unsigned char** out_payload) {
     const unsigned char* p = data;
@@ -454,7 +454,7 @@ static int read_bitnet_header(const unsigned char* data, size_t size, Config* co
 
     if (size < 12 * 4) return -1;
     magic = read_u32_le(&p, end);
-    if (magic != MODEL_MAGIC_BNET) return -2;
+    if (magic != MODEL_MAGIC_PSNT) return -2;
     version = read_u32_le(&p, end);
     quant_type = read_u32_le(&p, end);
     flags = read_u32_le(&p, end);
@@ -596,167 +596,6 @@ static int read_checkpoint_from_memory(const unsigned char* data, size_t size, C
     return 0;
 }
 
-static int read_bitnet_from_memory(const unsigned char* data, size_t size, Config* config, TransformerWeights* weights) {
-    const unsigned char* p = data;
-    const unsigned char* end = data + size;
-    int shared_weights = 0;
-    int freq_blocks = 0;
-    int quant_type = 0;
-    int kv_dim;
-    size_t bytes;
-    size_t layers;
-    size_t dim;
-    size_t hidden;
-    size_t vocab;
-
-    memset(weights, 0, sizeof(*weights));
-    weights->quantized = 1;
-
-    if (read_bitnet_header(data, size, config, &shared_weights, &freq_blocks, &quant_type, &p) != 0) {
-        return -30;
-    }
-    if (quant_type != 1) {
-        return -31;
-    }
-    if (expected_bitnet_bytes(config, shared_weights, freq_blocks) > size) {
-        return -32;
-    }
-
-    kv_dim = (config->dim * config->n_kv_heads) / config->n_heads;
-    layers = (size_t)config->n_layers;
-    dim = (size_t)config->dim;
-    hidden = (size_t)config->hidden_dim;
-    vocab = (size_t)config->vocab_size;
-
-    /* token embedding */
-    weights->q_token_s = (float*)malloc(vocab * sizeof(float));
-    if (!weights->q_token_s) return -33;
-    read_floats(&p, weights->q_token_s, vocab, end);
-    bytes = qbytes_for((int)vocab, (int)dim);
-    weights->q_token = (unsigned char*)malloc(bytes);
-    if (!weights->q_token) return -34;
-    read_bytes(&p, weights->q_token, bytes, end);
-
-    /* rms_att */
-    weights->rms_att_weight = (float*)malloc(layers * dim * sizeof(float));
-    if (!weights->rms_att_weight) return -35;
-    read_floats(&p, weights->rms_att_weight, layers * dim, end);
-
-    /* wq */
-    weights->q_wq_s = (float*)malloc(layers * dim * sizeof(float));
-    if (!weights->q_wq_s) return -36;
-    read_floats(&p, weights->q_wq_s, layers * dim, end);
-    bytes = layers * qbytes_for((int)dim, (int)dim);
-    weights->q_wq = (unsigned char*)malloc(bytes);
-    if (!weights->q_wq) return -37;
-    read_bytes(&p, weights->q_wq, bytes, end);
-
-    /* wk */
-    weights->q_wk_s = (float*)malloc(layers * (size_t)kv_dim * sizeof(float));
-    if (!weights->q_wk_s) return -38;
-    read_floats(&p, weights->q_wk_s, layers * (size_t)kv_dim, end);
-    bytes = layers * qbytes_for(kv_dim, (int)dim);
-    weights->q_wk = (unsigned char*)malloc(bytes);
-    if (!weights->q_wk) return -39;
-    read_bytes(&p, weights->q_wk, bytes, end);
-
-    /* wv */
-    weights->q_wv_s = (float*)malloc(layers * (size_t)kv_dim * sizeof(float));
-    if (!weights->q_wv_s) return -40;
-    read_floats(&p, weights->q_wv_s, layers * (size_t)kv_dim, end);
-    bytes = layers * qbytes_for(kv_dim, (int)dim);
-    weights->q_wv = (unsigned char*)malloc(bytes);
-    if (!weights->q_wv) return -41;
-    read_bytes(&p, weights->q_wv, bytes, end);
-
-    /* wo */
-    weights->q_wo_s = (float*)malloc(layers * dim * sizeof(float));
-    if (!weights->q_wo_s) return -42;
-    read_floats(&p, weights->q_wo_s, layers * dim, end);
-    bytes = layers * qbytes_for((int)dim, (int)dim);
-    weights->q_wo = (unsigned char*)malloc(bytes);
-    if (!weights->q_wo) return -43;
-    read_bytes(&p, weights->q_wo, bytes, end);
-
-    /* rms_ffn */
-    weights->rms_ffn_weight = (float*)malloc(layers * dim * sizeof(float));
-    if (!weights->rms_ffn_weight) return -44;
-    read_floats(&p, weights->rms_ffn_weight, layers * dim, end);
-
-    /* w1 */
-    weights->q_w1_s = (float*)malloc(layers * hidden * sizeof(float));
-    if (!weights->q_w1_s) return -45;
-    read_floats(&p, weights->q_w1_s, layers * hidden, end);
-    bytes = layers * qbytes_for((int)hidden, (int)dim);
-    weights->q_w1 = (unsigned char*)malloc(bytes);
-    if (!weights->q_w1) return -46;
-    read_bytes(&p, weights->q_w1, bytes, end);
-
-    /* w2 */
-    weights->q_w2_s = (float*)malloc(layers * dim * sizeof(float));
-    if (!weights->q_w2_s) return -47;
-    read_floats(&p, weights->q_w2_s, layers * dim, end);
-    bytes = layers * qbytes_for((int)dim, (int)hidden);
-    weights->q_w2 = (unsigned char*)malloc(bytes);
-    if (!weights->q_w2) return -48;
-    read_bytes(&p, weights->q_w2, bytes, end);
-
-    /* w3 */
-    weights->q_w3_s = (float*)malloc(layers * hidden * sizeof(float));
-    if (!weights->q_w3_s) return -49;
-    read_floats(&p, weights->q_w3_s, layers * hidden, end);
-    bytes = layers * qbytes_for((int)hidden, (int)dim);
-    weights->q_w3 = (unsigned char*)malloc(bytes);
-    if (!weights->q_w3) return -50;
-    read_bytes(&p, weights->q_w3, bytes, end);
-
-    /* rms_final */
-    weights->rms_final_weight = (float*)malloc(dim * sizeof(float));
-    if (!weights->rms_final_weight) return -51;
-    read_floats(&p, weights->rms_final_weight, dim, end);
-
-    /* skip freq_cis blocks if present */
-    if (freq_blocks > 0) {
-        size_t head_size = (size_t)config->dim / (size_t)config->n_heads;
-        size_t skip = (size_t)freq_blocks * (size_t)config->seq_len * head_size * sizeof(float);
-        if (p + skip > end) return -52;
-        p += skip;
-    }
-
-    if (!shared_weights) {
-        weights->q_wcls_s = (float*)malloc(vocab * sizeof(float));
-        if (!weights->q_wcls_s) return -53;
-        read_floats(&p, weights->q_wcls_s, vocab, end);
-        bytes = qbytes_for((int)vocab, (int)dim);
-        weights->q_wcls = (unsigned char*)malloc(bytes);
-        if (!weights->q_wcls) return -54;
-        read_bytes(&p, weights->q_wcls, bytes, end);
-    } else {
-        weights->q_wcls = weights->q_token;
-        weights->q_wcls_s = weights->q_token_s;
-    }
-
-    return 0;
-}
-
-static int build_transformer_from_memory(Transformer* t, const unsigned char* data, size_t size) {
-    int rc = read_checkpoint_from_memory(data, size, &t->config, &t->weights);
-    if (rc != 0) return rc;
-    malloc_run_state(&t->state, &t->config);
-    return 0;
-}
-
-static int build_transformer_bitnet_from_memory(Transformer* t, const unsigned char* data, size_t size) {
-    int rc = read_bitnet_from_memory(data, size, &t->config, &t->weights);
-    if (rc != 0) return rc;
-    malloc_run_state(&t->state, &t->config);
-    return 0;
-}
-
-static void free_transformer(Transformer* t) {
-    free_run_state(&t->state);
-    /* weights freed by OS exit; optional explicit frees omitted for brevity */
-}
 
 /* ---------- Tokenizer ---------- */
 
@@ -814,14 +653,6 @@ static void build_tokenizer_from_memory(Tokenizer* t, const unsigned char* data,
         read_bytes(&p, t->vocab[i], (size_t)len, end);
         t->vocab[i][len] = '\0';
     }
-}
-
-static void free_tokenizer(Tokenizer* t) {
-    int i;
-    for (i = 0; i < t->vocab_size; i++) { free(t->vocab[i]); }
-    free(t->vocab);
-    free(t->vocab_scores);
-    free(t->sorted_vocab);
 }
 
 static char* decode(Tokenizer* t, int prev_token, int token) {
@@ -982,16 +813,6 @@ static int sample_argmax(float* probabilities, int n) {
     return max_i;
 }
 
-static int sample_mult(float* probabilities, int n, float coin) {
-    float cdf = 0.0f;
-    int i;
-    for (i = 0; i < n; i++) {
-        cdf += probabilities[i];
-        if (coin < cdf) return i;
-    }
-    return n - 1;
-}
-
 static int compare_prob(const void* a, const void* b) {
     ProbIndex* a_ = (ProbIndex*)a;
     ProbIndex* b_ = (ProbIndex*)b;
@@ -1057,10 +878,6 @@ static void build_sampler(Sampler* sampler, int vocab_size, float temperature, f
     sampler->probindex = (ProbIndex*)malloc((size_t)vocab_size * sizeof(ProbIndex));
 }
 
-static void free_sampler(Sampler* sampler) {
-    free(sampler->probindex);
-}
-
 static unsigned int random_u32(uint64 *state) {
     *state ^= *state >> 12;
     *state ^= *state << 25;
@@ -1089,21 +906,7 @@ static void softmax(float* x, int size) {
     for (i = 0; i < size; i++) { x[i] /= sum; }
 }
 
-static void matmul(float* xout, float* x, float* w, int n, int d) {
-    int i, j;
-    float val;
-    size_t offset;
-    for (i = 0; i < d; i++) {
-        val = 0.0f;
-        for (j = 0; j < n; j++) {
-            offset = (size_t)i * (size_t)n + (size_t)j;
-            val += w[offset] * x[j];
-        }
-        xout[i] = val;
-    }
-}
-
-/* ---------- BitNet helpers (ternary, packed 2-bit) ---------- */
+/* ---------- Ternary helpers (packed 2-bit) ---------- */
 
 static size_t qbytes_for(int out, int in) {
     size_t total = (size_t)out * (size_t)in;
@@ -1254,165 +1057,6 @@ static void q_embedding_q4(float* x, const unsigned char* q, const float* scales
     }
 }
 
-#ifndef LLM_STREAMING
-static float* forward(Transformer* transformer, int token, int pos) {
-    Config* p = &transformer->config;
-    TransformerWeights* w = &transformer->weights;
-    RunState* s = &transformer->state;
-    float *x = s->x;
-    int dim = p->dim;
-    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    int kv_mul = p->n_heads / p->n_kv_heads;
-    int hidden_dim = p->hidden_dim;
-    int head_size = dim / p->n_heads;
-    float* content_row;
-    uint64 l;
-    int loff;
-    int h;
-    int i, j, t;
-    float val, freq, fcr, fci, a;
-    float* vv;
-    float* q;
-    float* att;
-    float* xb;
-    float score;
-    long matmul_size;
-    long matmul_size_kv;
-    float v0, v1;
-
-    if (w->quantized) {
-        q_embedding(x, w->q_token, w->q_token_s, p->vocab_size, dim, token);
-    } else {
-        content_row = w->token_embedding_table + token * dim;
-        memcpy(x, content_row, (size_t)dim * sizeof(*x));
-    }
-
-    for (l = 0; l < (uint64)p->n_layers; l++) {
-        rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
-        loff = (int)(l * p->seq_len * kv_dim);
-        s->k = s->key_cache + loff + pos * kv_dim;
-        s->v = s->value_cache + loff + pos * kv_dim;
-
-        if (w->quantized) {
-            size_t qbytes_dim = qbytes_for(dim, dim);
-            size_t qbytes_kv = qbytes_for(kv_dim, dim);
-            const unsigned char* wq_q = w->q_wq + (size_t)l * qbytes_dim;
-            const unsigned char* wk_q = w->q_wk + (size_t)l * qbytes_kv;
-            const unsigned char* wv_q = w->q_wv + (size_t)l * qbytes_kv;
-            const float* wq_s = w->q_wq_s + (size_t)l * (size_t)dim;
-            const float* wk_s = w->q_wk_s + (size_t)l * (size_t)kv_dim;
-            const float* wv_s = w->q_wv_s + (size_t)l * (size_t)kv_dim;
-            matmul_q(s->q, s->xb, wq_q, wq_s, dim, dim);
-            matmul_q(s->k, s->xb, wk_q, wk_s, dim, kv_dim);
-            matmul_q(s->v, s->xb, wv_q, wv_s, dim, kv_dim);
-        } else {
-            matmul_size = (long)l * dim * dim;
-            matmul_size_kv = (long)l * dim * kv_dim;
-            matmul(s->q, s->xb, w->wq + matmul_size, dim, dim);
-            matmul(s->k, s->xb, w->wk + matmul_size_kv, dim, kv_dim);
-            matmul(s->v, s->xb, w->wv + matmul_size_kv, dim, kv_dim);
-        }
-
-    /* RoPE: apply per head using head_size in the frequency exponent */
-    for (h = 0; h < p->n_heads; h++) {
-        float* qh = s->q + h * head_size;
-        for (i = 0; i < head_size; i += 2) {
-            freq = 1.0f / powf(p->rope_theta, (float)i / (float)head_size);
-            fcr = cosf((float)pos * freq);
-            fci = sinf((float)pos * freq);
-            v0 = qh[i];
-            v1 = qh[i + 1];
-            qh[i]     = v0 * fcr - v1 * fci;
-            qh[i + 1] = v0 * fci + v1 * fcr;
-        }
-    }
-
-    for (h = 0; h < p->n_kv_heads; h++) {
-        float* kh = s->k + h * head_size;
-        for (i = 0; i < head_size; i += 2) {
-            freq = 1.0f / powf(p->rope_theta, (float)i / (float)head_size);
-            fcr = cosf((float)pos * freq);
-            fci = sinf((float)pos * freq);
-            v0 = kh[i];
-            v1 = kh[i + 1];
-            kh[i]     = v0 * fcr - v1 * fci;
-            kh[i + 1] = v0 * fci + v1 * fcr;
-        }
-    }
-
-        for (h = 0; h < p->n_heads; h++) {
-            q = s->q + h * head_size;
-            att = s->att + h * p->seq_len;
-
-            for (t = 0; t <= pos; t++) {
-                float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                score = 0.0f;
-                for (i = 0; i < head_size; i++) { score += q[i] * k[i]; }
-                score /= safe_sqrt((float)head_size);
-                att[t] = score;
-            }
-
-            softmax(att, pos + 1);
-
-            vv = s->xb + h * head_size;
-            for (i = 0; i < head_size; i++) vv[i] = 0.0f;
-            for (t = 0; t <= pos; t++) {
-                float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                a = att[t];
-                for (i = 0; i < head_size; i++) vv[i] += a * v[i];
-            }
-        }
-
-        if (w->quantized) {
-            size_t qbytes_dim = qbytes_for(dim, dim);
-            const unsigned char* wo_q = w->q_wo + (size_t)l * qbytes_dim;
-            const float* wo_s = w->q_wo_s + (size_t)l * (size_t)dim;
-            matmul_q(s->xb2, s->xb, wo_q, wo_s, dim, dim);
-        } else {
-            matmul(s->xb2, s->xb, w->wo + (long)l * dim * dim, dim, dim);
-        }
-        for (i = 0; i < dim; i++) x[i] += s->xb2[i];
-
-        rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim);
-        if (w->quantized) {
-            size_t qbytes_w1 = qbytes_for(hidden_dim, dim);
-            const unsigned char* w1_q = w->q_w1 + (size_t)l * qbytes_w1;
-            const unsigned char* w3_q = w->q_w3 + (size_t)l * qbytes_w1;
-            const float* w1_s = w->q_w1_s + (size_t)l * (size_t)hidden_dim;
-            const float* w3_s = w->q_w3_s + (size_t)l * (size_t)hidden_dim;
-            matmul_q(s->hb, s->xb, w1_q, w1_s, dim, hidden_dim);
-            matmul_q(s->hb2, s->xb, w3_q, w3_s, dim, hidden_dim);
-        } else {
-            matmul(s->hb, s->xb, w->w1 + (long)l * dim * hidden_dim, dim, hidden_dim);
-            matmul(s->hb2, s->xb, w->w3 + (long)l * dim * hidden_dim, dim, hidden_dim);
-        }
-        for (i = 0; i < hidden_dim; i++) {
-            val = s->hb[i];
-            val = val * (1.0f / (1.0f + expf(-val)));
-            val = val * s->hb2[i];
-            s->hb[i] = val;
-        }
-        if (w->quantized) {
-            size_t qbytes_w2 = qbytes_for(dim, hidden_dim);
-            const unsigned char* w2_q = w->q_w2 + (size_t)l * qbytes_w2;
-            const float* w2_s = w->q_w2_s + (size_t)l * (size_t)dim;
-            matmul_q(s->xb, s->hb, w2_q, w2_s, hidden_dim, dim);
-        } else {
-            matmul(s->xb, s->hb, w->w2 + (long)l * dim * hidden_dim, hidden_dim, dim);
-        }
-        for (i = 0; i < dim; i++) x[i] += s->xb[i];
-    }
-
-    rmsnorm(x, x, w->rms_final_weight, dim);
-    if (w->quantized) {
-        matmul_q(s->logits, x, w->q_wcls, w->q_wcls_s, dim, p->vocab_size);
-    } else {
-        matmul(s->logits, x, w->wcls, dim, p->vocab_size);
-    }
-    return s->logits;
-}
-#endif /* !LLM_STREAMING */
-
 static void apply_repetition_penalty(float* logits, int vocab_size, const int* recent, int recent_count, float penalty) {
     int i;
     int t;
@@ -1474,207 +1118,6 @@ static long llm_time_ms(void) {
 #endif
 }
 
-#ifndef LLM_STREAMING
-int llm_generate_from_buffers(const unsigned char* model_data, size_t model_size,
-                              const unsigned char* tok_data, size_t tok_size,
-                              const char* prompt, int steps,
-                              float temperature, float topp,
-                              llm_stream_fn cb, void* user, llm_stats_t* stats) {
-    Transformer transformer;
-    Tokenizer tokenizer;
-    Sampler sampler;
-    int* prompt_tokens;
-    int num_prompt_tokens;
-    int next;
-    int token;
-    int pos;
-    float* logits;
-    long start_ms;
-    long end_ms;
-    size_t prompt_cap;
-    int shared_weights = 0;
-    int freq_blocks = 1;
-    Config cfg;
-    size_t expected_bytes;
-    int rc;
-    unsigned int magic;
-    int quant_type;
-    float temp;
-    float tp;
-    int topk;
-    float repeat_penalty;
-    int repeat_window;
-    uint64 seed;
-    int* recent_tokens;
-    int recent_count;
-
-    (void)tok_size;
-
-    llm_mem_current = 0;
-    llm_mem_peak = 0;
-
-    memset(&g_llm_err, 0, sizeof(g_llm_err));
-    g_llm_err.model_size = model_size;
-
-    memset(&cfg, 0, sizeof(cfg));
-    magic = 0;
-    if (model_size >= 4) {
-        magic = (unsigned int)model_data[0] |
-                ((unsigned int)model_data[1] << 8) |
-                ((unsigned int)model_data[2] << 16) |
-                ((unsigned int)model_data[3] << 24);
-    }
-    printf("LLM: magic=0x%08X size=%lu\n", magic, (unsigned long)model_size);
-    if (magic == MODEL_MAGIC_BNET) {
-        rc = read_bitnet_header(model_data, model_size, &cfg, &shared_weights, &freq_blocks, &quant_type, NULL);
-        g_llm_err.cfg = cfg;
-        g_llm_err.shared_weights = shared_weights;
-        g_llm_err.freq_blocks = freq_blocks;
-        if (rc != 0) {
-            g_llm_err.error_code = rc;
-            return rc;
-        }
-        expected_bytes = expected_bitnet_bytes(&cfg, shared_weights, freq_blocks);
-        printf("LLM: BNET dim=%d hid=%d layers=%d heads=%d kv=%d vocab=%d seq=%d shared=%d fb=%d qt=%d\n",
-               cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads,
-               cfg.vocab_size, cfg.seq_len, shared_weights, freq_blocks, quant_type);
-        printf("LLM: BNET expected=%lu bytes\n", (unsigned long)expected_bytes);
-        g_llm_err.expected_bytes = expected_bytes;
-        if (expected_bytes > model_size || quant_type != 1) {
-            g_llm_err.error_code = -11;
-            return -11;
-        }
-        printf("LLM: build_transformer_bitnet...\n");
-        rc = build_transformer_bitnet_from_memory(&transformer, model_data, model_size);
-        if (rc != 0) {
-            g_llm_err.error_code = -12;
-            return -12;
-        }
-        printf("LLM: build_transformer_bitnet ok\n");
-    } else {
-        rc = read_config_from_memory(model_data, model_size, &cfg, &shared_weights);
-        g_llm_err.cfg = cfg;
-        g_llm_err.shared_weights = shared_weights;
-        if (rc != 0) {
-            g_llm_err.error_code = rc;
-            return rc;
-        }
-        rc = detect_model_layout(model_size, &cfg, shared_weights, &shared_weights, &freq_blocks, &expected_bytes);
-        printf("LLM: FP32 dim=%d hid=%d layers=%d heads=%d kv=%d vocab=%d seq=%d shared=%d fb=%d\n",
-               cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads,
-               cfg.vocab_size, cfg.seq_len, shared_weights, freq_blocks);
-        printf("LLM: FP32 expected=%lu bytes\n", (unsigned long)expected_bytes);
-        g_llm_err.shared_weights = shared_weights;
-        g_llm_err.freq_blocks = freq_blocks;
-        g_llm_err.expected_bytes = expected_bytes;
-        if (rc != 0 || expected_bytes > model_size) {
-            g_llm_err.error_code = -11;
-            return -11;
-        }
-
-        printf("LLM: build_transformer...\n");
-        rc = build_transformer_from_memory(&transformer, model_data, model_size);
-        if (rc != 0) {
-            g_llm_err.error_code = -12;
-            return -12;
-        }
-        printf("LLM: build_transformer ok\n");
-    }
-    if (!prompt) prompt = "";
-    prompt_cap = strlen(prompt) + 3;
-    build_tokenizer_from_memory(&tokenizer, tok_data, tok_size, transformer.config.vocab_size);
-    printf("LLM: tokenizer built (vocab=%d)\n", transformer.config.vocab_size);
-
-    temp = temperature;
-    tp = topp;
-    topk = 40;
-    repeat_penalty = 1.1f;
-    repeat_window = 64;
-
-#ifdef _EE
-    seed = (uint64)DGET_T0_COUNT();
-#else
-    seed = (uint64)clock();
-#endif
-    seed ^= (uint64)model_size << 1;
-    seed ^= (uint64)tok_size << 17;
-    seed ^= (uint64)prompt_cap * 0x9E3779B97F4A7C15ULL;
-    build_sampler(&sampler, transformer.config.vocab_size, temp, tp, topk, repeat_penalty, repeat_window, seed);
-    prompt_tokens = (int*)malloc(prompt_cap * sizeof(int));
-    num_prompt_tokens = 0;
-    encode(&tokenizer, (char*)prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-    if (num_prompt_tokens < 1) {
-        return -1;
-    }
-
-    recent_tokens = NULL;
-    recent_count = 0;
-    if (sampler.repeat_window > 0) {
-        recent_tokens = (int*)malloc((size_t)sampler.repeat_window * sizeof(int));
-        if (recent_tokens) {
-            int i;
-            for (i = 0; i < num_prompt_tokens; i++) {
-                if (recent_count < sampler.repeat_window) {
-                    recent_tokens[recent_count++] = prompt_tokens[i];
-                } else {
-                    memmove(recent_tokens, recent_tokens + 1, (size_t)(sampler.repeat_window - 1) * sizeof(int));
-                    recent_tokens[sampler.repeat_window - 1] = prompt_tokens[i];
-                }
-            }
-        }
-    }
-
-    token = prompt_tokens[0];
-    pos = 0;
-    start_ms = 0;
-
-    while (pos < steps) {
-        logits = forward(&transformer, token, pos);
-        if (pos < num_prompt_tokens - 1) {
-            next = prompt_tokens[pos + 1];
-        } else {
-            next = sample(&sampler, logits, recent_tokens, recent_count);
-        }
-        pos++;
-        /* stop on EOS or unexpected BOS */
-        if (next == 2 || next == 1) { break; }
-        safe_append(decode(&tokenizer, token, next), cb, user);
-        token = next;
-        if (recent_tokens && sampler.repeat_window > 0) {
-            if (recent_count < sampler.repeat_window) {
-                recent_tokens[recent_count++] = token;
-            } else {
-                memmove(recent_tokens, recent_tokens + 1, (size_t)(sampler.repeat_window - 1) * sizeof(int));
-                recent_tokens[sampler.repeat_window - 1] = token;
-            }
-        }
-        if (start_ms == 0) start_ms = llm_time_ms();
-    }
-
-    end_ms = llm_time_ms();
-
-    if (recent_tokens) free(recent_tokens);
-
-    if (stats) {
-        stats->tokens = pos > 1 ? (pos - 1) : 0;
-        stats->seconds = (float)(end_ms - start_ms) / 1000.0f;
-        if (stats->seconds > 0.0f) {
-            stats->tok_per_s = (float)stats->tokens / stats->seconds;
-        } else {
-            stats->tok_per_s = 0.0f;
-        }
-        stats->mem_current = llm_mem_current;
-        stats->mem_peak = llm_mem_peak;
-    }
-
-    free(prompt_tokens);
-    free_sampler(&sampler);
-    free_tokenizer(&tokenizer);
-    free_transformer(&transformer);
-    return 0;
-}
-#endif /* !LLM_STREAMING */
-
 /* ================================================================
  *  Streaming inference: weights read from CD one matrix at a time
  * ================================================================ */
@@ -1727,7 +1170,7 @@ static int build_transformer_streaming(Transformer* t, StreamCtx* stream,
     memset(w, 0, sizeof(*w));
     w->quantized = 1;
 
-    rc = read_bitnet_header(header_data, header_size, p, &shared_weights, &freq_blocks, &quant_type, &payload);
+    rc = read_psnt_header(header_data, header_size, p, &shared_weights, &freq_blocks, &quant_type, &payload);
     if (rc != 0) return rc;
     if (quant_type != 1 && quant_type != 4) return -31;
 
@@ -2418,7 +1861,7 @@ static int build_brandon(Transformer* t, StreamCtx* stream,
     memset(w, 0, sizeof(*w));
     w->quantized = 1;
 
-    rc = read_bitnet_header(header_data, header_size, p, &shared_weights,
+    rc = read_psnt_header(header_data, header_size, p, &shared_weights,
                             &freq_blocks, &quant_type, &payload);
     if (rc != 0) return rc;
     if (quant_type != 4 && quant_type != 8) return -31;
