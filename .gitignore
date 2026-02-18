@@ -5,3 +5,10 @@
 *.iso
 *.iml
 *.ims
+*.bnet
+*.bin
+*.pyc
+__pycache__/
+third_party/
+tools/test_q4_c
+venv/

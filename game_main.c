@@ -1,4 +1,4 @@
-// PS2 LLM Demo - stories260K
+// PS2 LLM Demo - tinyllama-110M (BitNet)
 #include "biw_engine.h"
 #include "../ps2_biw_engine/src/overlay/biw_text.h"
 #include "../ps2_biw_engine/src/geometry/simple_model_loader.h"
@@ -17,6 +17,7 @@
 #include <libdev.h>
 
 #include "scene_pool_size.h"
+#include "lsn_table.h"
 #include "../ps2_biw_engine/src/memory/biw_mem.h"
 
 #define TEXT_COLS 79
@@ -30,6 +31,9 @@ static char memory_pool[BIW_SCENE_POOL_SIZE] = {1};
 static biw_mem_block_t block_meta[MAX_MEM_BLOCKS];
 biw_mem_heap_t g_heap;
 int g_alloc_scene_id = 0;
+int g_padman_loaded = 0;
+int g_libsd_loaded = 0;
+int g_mcserv_loaded = 0;
 static int heap_initialized = 0;
 
 static void ensure_heap_init(void) {
@@ -89,9 +93,110 @@ static char g_screen[TEXT_ROWS][TEXT_COLS + 1];
 static int g_cur_row = OUT_START_ROW;
 static int g_cur_col = 0;
 static int g_tokens_since_render = 0;
+#define LLM_STREAMING
 #include "llama_ps2.c"
 
 static llm_stats_t g_stats;
+
+/* LLM streaming state */
+#define LLM_HEAP_SIZE (27 * 1024 * 1024) /* 27 MB */
+static unsigned char g_llm_heap_storage[LLM_HEAP_SIZE] __attribute__((aligned(64)));
+static unsigned char* g_llm_heap = NULL;
+static StreamCtx g_stream;
+static unsigned char* g_tok_data = NULL;
+static int g_tok_size = 0;
+static unsigned char g_bnet_header[2048] __attribute__((aligned(64)));
+static unsigned char g_cd_scratch[32768] __attribute__((aligned(64))); /* 16 sectors */
+static int g_bnet_header_size = 0;
+static int g_bnet_lsn = 0;
+static int g_chat_mode = 0;
+
+static int llm_cd_read_callback(void* dst, size_t offset, size_t size, void* user) {
+    sceCdRMode mode;
+    int start_sector;
+    int sub_offset;
+    int total_sectors;
+    int result;
+    unsigned char* out = (unsigned char*)dst;
+    size_t bytes_left, dst_off;
+    int sector, skip;
+    (void)user;
+
+    if (size == 0) return 0;
+
+    start_sector = g_bnet_lsn + (int)(offset / 2048);
+    sub_offset = (int)(offset % 2048);
+    total_sectors = (int)((sub_offset + size + 2047) / 2048);
+
+    mode.trycount = 0;
+    mode.spindlctrl = SCECdSpinNom;
+    mode.datapattern = SCECdSecS2048;
+
+    /* Fast path: fully aligned offset, size, and destination */
+    if (sub_offset == 0 && (size % 2048) == 0 && ((unsigned int)dst & 63) == 0) {
+        result = sceCdRead(start_sector, total_sectors, dst, &mode);
+        if (!result) return -1;
+        sceCdSync(0);
+        FlushCache(0);
+        return 0;
+    }
+
+    bytes_left = size;
+    dst_off = 0;
+    sector = start_sector;
+    skip = sub_offset;
+
+    /* Head: partial first sector */
+    if (skip > 0) {
+        size_t chunk = 2048 - (size_t)skip;
+        if (chunk > bytes_left) chunk = bytes_left;
+        result = sceCdRead(sector, 1, g_cd_scratch, &mode);
+        if (!result) return -1;
+        sceCdSync(0);
+        FlushCache(0);
+        memcpy(out, g_cd_scratch + skip, chunk);
+        dst_off += chunk;
+        bytes_left -= chunk;
+        sector++;
+    }
+
+    /* Bulk: read directly if destination is 64-byte aligned */
+    if (bytes_left >= 2048 && ((unsigned int)(out + dst_off) & 63) == 0) {
+        int bulk = (int)(bytes_left / 2048);
+        result = sceCdRead(sector, bulk, out + dst_off, &mode);
+        if (!result) return -1;
+        sceCdSync(0);
+        FlushCache(0);
+        dst_off += (size_t)bulk * 2048;
+        bytes_left -= (size_t)bulk * 2048;
+        sector += bulk;
+    } else {
+        /* Batch through aligned scratch (16 sectors = 32 KB per batch) */
+        while (bytes_left >= 2048) {
+            int n_full = (int)(bytes_left / 2048);
+            int batch = (n_full < 16) ? n_full : 16;
+            result = sceCdRead(sector, batch, g_cd_scratch, &mode);
+            if (!result) return -1;
+            sceCdSync(0);
+            FlushCache(0);
+            memcpy(out + dst_off, g_cd_scratch, (size_t)batch * 2048);
+            dst_off += (size_t)batch * 2048;
+            bytes_left -= (size_t)batch * 2048;
+            sector += batch;
+        }
+    }
+
+    /* Tail: partial last sector */
+    if (bytes_left > 0) {
+        result = sceCdRead(sector, 1, g_cd_scratch, &mode);
+        if (!result) return -1;
+        sceCdSync(0);
+        FlushCache(0);
+        memcpy(out + dst_off, g_cd_scratch, bytes_left);
+    }
+    return 0;
+}
+
 /* libpad expects a 256-byte DMA buffer aligned to 64 bytes */
 static unsigned char g_pad_buf[256] __attribute__((aligned(64)));
 static int g_pad_inited = 0;
@@ -118,7 +223,7 @@ static int g_pad_port_opened = 0;
 
 /* Prompt editing */
 #define PROMPT_MAX 128
-static char g_prompt_buf[PROMPT_MAX] = "Narcissistic Orange Man.";
+static char g_prompt_buf[PROMPT_MAX] = "hello, how are you?";
 
 static void console_clear(void) {
     int r, c;
@@ -194,24 +299,44 @@ static void update_header(void) {
     char line1[TEXT_COLS + 1];
     int mem_cur_kb = (int)(g_stats.mem_current / 1024);
     int mem_peak_kb = (int)(g_stats.mem_peak / 1024);
+    int tps_int, tps_frac;
 
     memset(line0, ' ', TEXT_COLS);
     line0[TEXT_COLS] = '\0';
-    snprintf(line0, TEXT_COLS, "PS2 LLM Demo - stories260K");
+    snprintf(line0, TEXT_COLS, "PS2 LLM Demo");
+
+    /* Avoid snprintf %%f — PS2 newlib %f triggers TLB miss */
+    tps_int = (int)g_stats.tok_per_s;
+    tps_frac = (int)((g_stats.tok_per_s - (float)tps_int) * 100.0f);
+    if (tps_frac < 0) tps_frac = -tps_frac;
 
     memset(line1, ' ', TEXT_COLS);
     line1[TEXT_COLS] = '\0';
     snprintf(line1, TEXT_COLS,
-             "tok/s: %.2f  tokens: %d  mem: %dK (peak %dK)",
-             g_stats.tok_per_s, g_stats.tokens, mem_cur_kb, mem_peak_kb);
+             "tok/s: %d.%02d  tokens: %d  mem: %dK (peak %dK)",
+             tps_int, tps_frac, g_stats.tokens, mem_cur_kb, mem_peak_kb);
 
     strncpy(g_screen[0], line0, TEXT_COLS);
     strncpy(g_screen[1], line1, TEXT_COLS);
 }
 
 static void llm_stream_cb(const char* piece, void* user) {
+    char buf[256];
+    const unsigned char* src = (const unsigned char*)piece;
+    int i = 0;
     (void)user;
-    console_puts(piece);
+    while (*src && i < 254) {
+        if (src[0] == 0xE2 && src[1] == 0x96 && src[2] == 0x81) {
+            buf[i++] = ' ';  /* SentencePiece space marker */
+            src += 3;
+        } else if (*src >= 0x80) {
+            src++;  /* skip non-ASCII */
+        } else {
+            buf[i++] = (char)*src++;
+        }
+    }
+    buf[i] = '\0';
+    console_puts(buf);
     g_tokens_since_render++;
     if (g_tokens_since_render >= 8) {
         g_tokens_since_render = 0;
@@ -539,47 +664,69 @@ static void clamp_cursor(kb_cursor_t* cur) {
     }
 }
 
-static void run_generation(const unsigned char* model_data, int model_size,
-                           const unsigned char* tok_data, int tok_size,
-                           const char* prompt) {
+static void run_generation_streaming(const char* prompt) {
     console_clear();
     update_header();
     console_puts("Prompt: ");
     console_puts(prompt);
     console_newline();
     console_newline();
-    console_puts("Generating...\n");
+    console_puts("Loading model from CD...\n");
     render_frame();
 
+    /* Reset bump heap for each generation */
+    llm_bump_reset();
+
     memset(&g_stats, 0, sizeof(g_stats));
-    if (llm_generate_from_buffers(model_data, (size_t)model_size,
-                                  tok_data, (size_t)tok_size,
-                                  prompt, 256, 0.7f, 0.9f,
-                                  llm_stream_cb, NULL, &g_stats) != 0) {
-        const llm_error_info_t* err = llm_get_error_info();
-        char buf[128];
-        console_puts("LLM ERROR\n");
-        snprintf(buf, sizeof(buf), "code: %d", err->error_code);
-        console_puts(buf);
-        console_newline();
-        snprintf(buf, sizeof(buf), "dim:%d hid:%d layers:%d",
-                 err->cfg.dim, err->cfg.hidden_dim, err->cfg.n_layers);
-        console_puts(buf);
-        console_newline();
-        snprintf(buf, sizeof(buf), "heads:%d kv:%d vocab:%d",
-                 err->cfg.n_heads, err->cfg.n_kv_heads, err->cfg.vocab_size);
-        console_puts(buf);
-        console_newline();
-        snprintf(buf, sizeof(buf), "seq:%d shared:%d",
-                 err->cfg.seq_len, err->shared_weights);
-        console_puts(buf);
-        console_newline();
-        snprintf(buf, sizeof(buf), "exp:%lu size:%lu",
-                 (unsigned long)err->expected_bytes, (unsigned long)err->model_size);
-        console_puts(buf);
-        console_newline();
-        update_header();
-        render_frame();
+    memset(&g_stream, 0, sizeof(g_stream));
+    g_stream.read_fn = llm_cd_read_callback;
+    g_stream.read_user = NULL;
+
+    {
+        /* Detect BNET version from header: version at bytes 4-7 */
+        unsigned int bnet_ver = 0;
+        int gen_rc;
+        if (g_bnet_header_size >= 8) {
+            bnet_ver = (unsigned int)g_bnet_header[4] |
+                       ((unsigned int)g_bnet_header[5] << 8) |
+                       ((unsigned int)g_bnet_header[6] << 16) |
+                       ((unsigned int)g_bnet_header[7] << 24);
+        }
+        if (bnet_ver >= 3) {
+            printf("LLM: BNET v%u -> brandon path\n", bnet_ver);
+            gen_rc = llm_generate_brandon(g_bnet_header, (size_t)g_bnet_header_size,
+                                          g_tok_data, (size_t)g_tok_size,
+                                          &g_stream, prompt, 256, 0.4f, 0.9f,
+                                          llm_stream_cb, NULL, &g_stats);
+        } else {
+            gen_rc = llm_generate_streaming(g_bnet_header, (size_t)g_bnet_header_size,
+                                            g_tok_data, (size_t)g_tok_size,
+                                            &g_stream, prompt, 256, 0.4f, 0.9f,
+                                            g_chat_mode,
+                                            llm_stream_cb, NULL, &g_stats);
+        }
+        if (gen_rc != 0) {
+            const llm_error_info_t* err = llm_get_error_info();
+            char buf[128];
+            console_puts("LLM ERROR\n");
+            snprintf(buf, sizeof(buf), "code: %d", err->error_code);
+            console_puts(buf);
+            console_newline();
+            snprintf(buf, sizeof(buf), "dim:%d hid:%d layers:%d",
+                     err->cfg.dim, err->cfg.hidden_dim, err->cfg.n_layers);
+            console_puts(buf);
+            console_newline();
+            snprintf(buf, sizeof(buf), "heads:%d kv:%d vocab:%d",
+                     err->cfg.n_heads, err->cfg.n_kv_heads, err->cfg.vocab_size);
+            console_puts(buf);
+            console_newline();
+            snprintf(buf, sizeof(buf), "seq:%d shared:%d",
+                     err->cfg.seq_len, err->shared_weights);
+            console_puts(buf);
+            console_newline();
+            update_header();
+            render_frame();
+        }
     }
 
     update_header();
@@ -588,10 +735,6 @@ static void run_generation(const unsigned char* model_data, int model_size,
 
 int main(void) {
     biw_engine_t* engine = NULL;
-    unsigned char* model_data = NULL;
-    unsigned char* tok_data = NULL;
-    int model_size = 0;
-    int tok_size = 0;
     const char* prompt = g_prompt_buf;
     ui_mode_t mode = UI_IDLE;
     int idle_drawn = 0;
@@ -599,8 +742,9 @@ int main(void) {
     kb_cursor_t kb = {0, 0};
     unsigned short pad_prev = 0;
     unsigned short pad_display_prev = 0xffff;
+    int i;
 
-    printf("PS2 LLM Demo: Starting\n");
+    printf("PS2 LLM Demo: Starting (streaming mode)\n");
 
     reboot_iop_early();
     load_iop_modules();
@@ -638,22 +782,118 @@ int main(void) {
     console_puts(prompt);
     console_newline();
     console_newline();
-    /* render_pad_state_line(0); */
     render_frame();
 
-    printf("Loading model and tokenizer...\n");
-    model_data = simple_file_load_raw("stories260K.bin", &model_size);
-    tok_data = simple_file_load_raw("tok512.bin", &tok_size);
+    /* LLM bump heap: static BSS array (27 MB, 64-byte aligned for CD DMA) */
+    g_llm_heap = g_llm_heap_storage;
+    printf("LLM: heap at %p (%d bytes)\n", (void*)g_llm_heap, LLM_HEAP_SIZE);
+    llm_bump_init(g_llm_heap, LLM_HEAP_SIZE);
 
-    if (!model_data || !tok_data) {
-        console_puts("Failed to load model/tokenizer\n");
-        render_frame();
-        return -1;
+    /* Discover model + tokenizer pair from LSN table.
+     * Priority: SmolLM2 Q4 > TinyLlama Q4 > TinyLlama ternary
+     * file_table names may have directory prefix (e.g. DATA\\LLM\\FOO.BNET)
+     * so match by suffix instead of exact strcmp. */
+    {
+        static const struct { const char* model; const char* tok; int chat; } model_table[] = {
+            { "BRANDON-Q8.BNET",  "TOK8K.BIN", 1 },
+            { "STORIES260K.BIN",  "TOK512.BIN", 0 },
+            { NULL, NULL, 0 }
+        };
+        const char* tok_name = NULL;
+        int mi;
+        g_bnet_lsn = 0;
+        g_chat_mode = 0;
+        for (mi = 0; model_table[mi].model != NULL; mi++) {
+            for (i = 0; file_table[i].name != NULL; i++) {
+                size_t fl = strlen(file_table[i].name);
+                size_t ml = strlen(model_table[mi].model);
+                if (ml <= fl && strcmp(file_table[i].name + fl - ml, model_table[mi].model) == 0) {
+                    g_bnet_lsn = file_table[i].lsn;
+                    tok_name = model_table[mi].tok;
+                    g_chat_mode = model_table[mi].chat;
+                    printf("LLM: found %s at LSN %d (size=%d) chat=%d\n",
+                           model_table[mi].model, g_bnet_lsn, file_table[i].size, g_chat_mode);
+                    break;
+                }
+            }
+            if (g_bnet_lsn != 0) break;
+        }
+        if (g_bnet_lsn == 0) {
+            console_puts("No model BNET in LSN table\n");
+            render_frame();
+            return -1;
+        }
+
+        /* Load tokenizer into bump heap (persists via watermark) */
+        printf("LLM: loading tokenizer %s from CD...\n", tok_name);
+        {
+            int tok_lsn = 0;
+            int tok_file_size = 0;
+            int tok_sectors;
+            sceCdRMode rd_mode;
+            unsigned char* tok_buf;
+
+            for (i = 0; file_table[i].name != NULL; i++) {
+                size_t fl = strlen(file_table[i].name);
+                size_t tl = strlen(tok_name);
+                if (tl <= fl && strcmp(file_table[i].name + fl - tl, tok_name) == 0) {
+                    tok_lsn = file_table[i].lsn;
+                    tok_file_size = file_table[i].size;
+                    break;
+                }
+            }
+            if (tok_lsn == 0) {
+                console_puts("Tokenizer not in LSN table\n");
+                render_frame();
+                return -1;
+            }
+            /* Bump-allocate with 64-byte alignment for CD DMA */
+            tok_sectors = (tok_file_size + 2047) / 2048;
+            llm_bump_offset = (llm_bump_offset + 63) & ~(size_t)63;
+            tok_buf = (unsigned char*)(llm_bump_base + llm_bump_offset);
+            llm_bump_offset += (size_t)tok_sectors * 2048;
+            llm_mem_current = llm_bump_offset;
+            if (llm_mem_current > llm_mem_peak) llm_mem_peak = llm_mem_current;
+
+            rd_mode.trycount = 0;
+            rd_mode.spindlctrl = SCECdSpinNom;
+            rd_mode.datapattern = SCECdSecS2048;
+            if (!sceCdRead(tok_lsn, tok_sectors, tok_buf, &rd_mode)) {
+                console_puts("Failed to read tokenizer\n");
+                render_frame();
+                return -1;
+            }
+            sceCdSync(0);
+            FlushCache(0);
+            g_tok_data = tok_buf;
+            g_tok_size = tok_file_size;
+            printf("LLM: tokenizer loaded (%d bytes, %d sectors)\n",
+                   tok_file_size, tok_sectors);
+
+            /* Set watermark so tokenizer persists across bump resets */
+            llm_bump_set_watermark();
+        }
     }
+
+    /* Read first sector to get BNET header */
+    {
+        sceCdRMode rd_mode;
+        rd_mode.trycount = 0;
+        rd_mode.spindlctrl = SCECdSpinNom;
+        rd_mode.datapattern = SCECdSecS2048;
+        if (!sceCdRead(g_bnet_lsn, 1, g_bnet_header, &rd_mode)) {
+            console_puts("Failed to read BNET header\n");
+            render_frame();
+            return -1;
+        }
+        sceCdSync(0);
+        g_bnet_header_size = 2048;
+    }
+    printf("LLM: BNET header read ok\n");
 
     /* Auto-generate once at startup */
     mode = UI_GENERATING;
-    run_generation(model_data, model_size, tok_data, tok_size, prompt);
+    run_generation_streaming(prompt);
     mode = UI_IDLE;
     idle_drawn = 0;
     idle_prompt_wait = 1;
@@ -679,13 +919,11 @@ int main(void) {
                 idle_drawn = 1;
             }
             if (pad != pad_display_prev) {
-                /* render_pad_state_line(pad);
-                render_frame(); */
                 pad_display_prev = pad;
             }
             if (pressed & PAD_BTN_SQUARE) { /* SQUARE */
                 mode = UI_GENERATING;
-                run_generation(model_data, model_size, tok_data, tok_size, prompt);
+                run_generation_streaming(prompt);
                 mode = UI_IDLE;
                 idle_drawn = 0;
                 idle_prompt_wait = 1;
@@ -738,7 +976,7 @@ int main(void) {
                         g_prompt_buf[0] = '\0';
                     } else if (key == '\r') {
                         mode = UI_GENERATING;
-                        run_generation(model_data, model_size, tok_data, tok_size, prompt);
+                        run_generation_streaming(prompt);
                         mode = UI_IDLE;
                         idle_drawn = 0;
                         idle_prompt_wait = 1;
