@@ -4,7 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-PS2 LLM Demo: runs small LLaMA-like language models on PlayStation 2 hardware. The primary model is **brandon-tiny-10m** (Q8, ~10.4 MB), a custom architecture with DenseFormer attention, block sharing, value residual, and register tokens. Model weights stream from CD-ROM through a 27 MB static heap using the PSNT binary format.
+PS2 LLM Demo: runs small LLaMA-like language models on PlayStation 2 hardware. Website: https://naranjositos.tech/
+
+The primary model is [brandon-tiny-10m-instruct](https://huggingface.co/xaskasdf/brandon-tiny-10m-instruct) (Q8, ~10.4 MB), a custom architecture with DenseFormer attention, block sharing, value residual, and register tokens. Model weights stream from CD-ROM through a 27 MB static heap using the PSNT binary format.
+
+Other models tested (see `MODELS.md` for full details):
+- [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) — Q4, ~77 MB streamed
+- [TinyLlama 110M](https://huggingface.co/karpathy/tinyllamas) — ternary (~27 MB) and Q4 (~30 MB)
+- [stories260K](https://huggingface.co/karpathy/tinyllamas) — tiny float32 test model
 
 ## Build
 
