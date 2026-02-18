@@ -8,6 +8,8 @@ The answer is yes. The PS2's Emotion Engine (MIPS-III @ 294 MHz, 32 MB RAM) can 
 
 **Website:** [naranjositos.tech](https://naranjositos.tech/)
 
+![PS2 LLM Demo running on PlayStation 2](screenshot.png)
+
 ## How It Works
 
 The PS2 has 32 MB of RAM total. Model weights don't need to fit in memory -- the inference engine streams them from CD-ROM one matrix at a time during the forward pass. Only activations, KV cache, token embeddings, and RMS norms stay in RAM.
