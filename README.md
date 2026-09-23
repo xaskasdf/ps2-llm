@@ -1,3 +1,5 @@
+
+
 # PS2 LLM Demo
 
 Running a large language model on a PlayStation 2.
@@ -42,7 +44,7 @@ Output: `build/ps2_llm_demo.elf` (ELF) and `build/ps2_llm_demo.iso` (bootable CD
 
 ## Model Conversion
 
-Requires Python with `numpy` and `torch`:
+Requires Python with `numpy`, `torch`, and `sentencepiece`:
 
 ```bash
 # Brandon model (custom architecture): safetensors -> PSNT v3 Q8
